@@ -1,0 +1,483 @@
+---
+title: "506-hw6"
+author: "Zhixuan Li"
+format:
+  html:
+    embed-resources: true
+editor: visual
+---
+This is a link:https://github.com/lizhixuan202603-sudo/506-hw6
+
+# Problem 1
+```{r}
+# install.packages(c("Rcpp", "microbenchmark"))
+library(Rcpp)
+library(microbenchmark)
+```
+
+## a. Optimized C++ function using Rcpp
+We implement the formula g1 in C++ by computing the mean, the second central moment, and the third central moment in a single pass (or two passes) to save memory.
+```{r}
+cppFunction('
+double C_skewness(NumericVector x) {
+  int n = x.size();
+  double mean = 0.0;
+  
+  // 1. Compute the mean
+  for(int i = 0; i < n; ++i) {
+    mean += x[i];
+  }
+  mean /= n;
+  
+  double m2 = 0.0; // Second central moment
+  double m3 = 0.0; // Third central moment
+  
+  // 2. Compute moments using direct multiplication (much faster than pow)
+  for(int i = 0; i < n; ++i) {
+    double diff = x[i] - mean;
+    double diff2 = diff * diff; 
+    m2 += diff2;
+    m3 += diff2 * diff;         
+  }
+  
+  m2 /= n;
+  m3 /= n;
+  
+  // 3. Calculate skewness (using sqrt for the denominator)
+  double skewness = m3 / (m2 * sqrt(m2));
+  return skewness;
+}
+')
+
+```
+
+
+
+## b. R_skewness()
+In base R, we can leverage vectorized operations. Note that while vectorization is fast, creating intermediate large vectors (like diff, diff^2, diff^3) can be memory-intensive.
+```{r}
+R_skewness <- function(x) {
+  n <- length(x)
+  mean_x <- mean(x)
+  diff <- x - mean_x
+  
+  m2 <- sum(diff^2) / n
+  m3 <- sum(diff^3) / n
+  
+  skewness <- m3 / (m2^(3/2))
+  return(skewness)
+}
+```
+
+## c. Generate data and compare outputs
+We generate a vector of length 1,000 using the specified seed and distribution, then compare the outputs of both functions using all.equal().
+```{r}
+set.seed(506)
+x <- rnorm(1000)
+
+# Compute using both functions
+c_skew <- C_skewness(x)
+r_skew <- R_skewness(x)
+
+# Print the results
+cat("C++ Skewness:", c_skew, "\n")
+cat("R Skewness:  ", r_skew, "\n")
+
+# Compare using all.equal()
+# all.equal() returns TRUE if the difference is within the tolerance level
+comparison <- all.equal(c_skew, r_skew)
+cat("Are the results equal?", comparison, "\n")
+```
+
+## d. Benchmarking
+Generate vectors of lengths 10^3, 10^5, 10^6. We use the microbenchmark package to compare the computational performance of both functions.
+```{r}
+# Generate vectors of different lengths
+x_1e3 <- rnorm(10^3)
+x_1e5 <- rnorm(10^5)
+x_1e6 <- rnorm(10^6)
+
+# Run the benchmark (times = 50 means each expression is evaluated 50 times)
+bench_results <- microbenchmark(
+  C_1e3 = C_skewness(x_1e3),
+  R_1e3 = R_skewness(x_1e3),
+  C_1e5 = C_skewness(x_1e5),
+  R_1e5 = R_skewness(x_1e5),
+  C_1e6 = C_skewness(x_1e6),
+  R_1e6 = R_skewness(x_1e6),
+  times = 50
+)
+
+# Print the benchmark results
+print(bench_results)
+```
+
+## e. Briefly discuss whether Rcpp improves computational performance in this example. 
+Does the advantage change with the vector length?
+
+Yes, Rcpp significantly improves computational performance in this example. Based on the benchmark results, the C++ function (C_skewness) is consistently faster than the base R function (R_skewness) across all tested vector lengths (10^3, 10^5, and 
+10^6).
+
+The performance advantage does change, but it generally remains heavily in favor of C++ as the vector length increases. There are two primary reasons for this:
+
+(1)Avoiding Intermediate Memory Allocation: In base R, operations like diff^2 and diff^3 create large temporary vectors in memory. At length 10^6, allocating and garbage-collecting these massive vectors causes significant overhead. In contrast, the C++ code uses a single for loop to accumulate the moments directly without allocating any additional large memory blocks.
+
+(2)Computational Efficiency: By replacing the costly generic pow() function with direct multiplication in C++, the C++ loop executes at the CPU's maximum efficiency, whereas R suffers from the overhead of function dispatch and memory management for vectorized operations.
+
+# Problem 2
+## Mock the base waldCI class 
+```{r}
+library(methods)
+library(parallel)
+library(ggplot2)
+
+setClass("waldCI", representation(
+  est = "numeric", 
+  se = "numeric", 
+  level = "numeric"
+))
+```
+
+## a. Define subclass and constructor
+```{r}
+# Note: Avoid reusing slot names. Define new slots for bootstrap specifics.
+setClass("bootstrapWaldCI",
+         contains = "waldCI",
+         representation(
+           boot_reps = "numeric",
+           compute_method = "character",
+           boot_results = "numeric",
+           call_data = "ANY",      # Store the dataset safely
+           call_fun = "function"   # Store the function safely
+         ))
+
+```
+
+```{r}
+# Constructor function
+makeBootstrapCI <- function(fun, data, reps = 1000, level = 0.95, compute = c("serial", "parallel")) {
+  compute <- match.arg(compute)
+  
+  # Internal bootstrap logic
+  run_bootstrap <- function() {
+    n <- nrow(data) 
+    
+    one_rep <- function(i) {
+      idx <- sample(1:n, size = n, replace = TRUE)
+      boot_data <- data[idx, , drop = FALSE]
+      return(fun(boot_data))
+    }
+    
+    if (compute == "serial") {
+      res <- sapply(1:reps, one_rep)
+    } else {
+      # Use PSOCK cluster for cross-platform compatibility (including Windows)
+      cl <- makePSOCKcluster(max(1, detectCores() - 1))
+      clusterExport(cl, varlist = c("data", "fun", "n"), envir = environment())
+      res <- parSapply(cl, 1:reps, one_rep)
+      stopCluster(cl)
+    }
+    return(res)
+  }
+  
+  # Execute bootstrap
+  boot_res <- run_bootstrap()
+  
+  # Create and return the S4 object
+  new("bootstrapWaldCI", 
+      est = mean(boot_res), 
+      se = sd(boot_res), 
+      level = level,
+      boot_reps = reps,
+      compute_method = compute,
+      boot_results = boot_res,
+      call_data = data,
+      call_fun = fun)
+}
+```
+
+```{r}
+# Define generic and method for rebootstrap
+setGeneric("rebootstrap", function(object, ...) standardGeneric("rebootstrap"))
+
+setMethod("rebootstrap", "bootstrapWaldCI", function(object, ...) {
+  original_data <- object@call_data
+  original_fun <- object@call_fun
+  
+  # Re-run using the constructor
+  return(makeBootstrapCI(
+    fun = original_fun, 
+    data = original_data, 
+    reps = object@boot_reps, 
+    level = object@level, 
+    compute = object@compute_method
+  ))
+})
+```
+
+
+## b. Execute test on diamonds dataset
+```{r}
+cat("\n--- Part b: Testing with diamonds dataset ---\n")
+ci1 <- makeBootstrapCI(function(x) mean(x$y),
+                       ggplot2::diamonds,
+                       reps = 1000, 
+                       compute = "serial")
+
+print(ci1)
+rebootstrap(ci1)
+
+```
+
+```{r}
+# Performance comparison
+time_serial_b <- system.time({
+  ci1_serial <- makeBootstrapCI(function(x) mean(x$y), ggplot2::diamonds, reps = 1000, compute = "serial")
+})
+
+time_parallel_b <- system.time({
+  ci1_parallel <- makeBootstrapCI(function(x) mean(x$y), ggplot2::diamonds, reps = 1000, compute = "parallel")
+})
+
+cat("\nSerial Execution Time:\n"); print(time_serial_b)
+cat("Parallel Execution Time:\n"); print(time_parallel_b)
+```
+
+Compare and comment:
+In the test using the diamonds dataset, the serial execution was faster than the parallel execution. This counter-intuitive result is due to overhead. The diamonds dataset is relatively large (~54,000 rows). When using the parallel PSOCK cluster (especially on Windows), the master process must serialize and export the entire dataset and environment to the worker nodes. The time required for this setup and communication overhead far exceeds the time saved by parallelizing a simple mean() calculation.
+
+
+## c. Define dispCoef and test on mtcars dataset
+```{r}
+cat("\n--- Part c: Testing with mtcars dataset ---\n")
+
+# Define dispCoef function
+dispCoef <- function(data) {
+  fit <- lm(mpg ~ cyl + disp + wt, data = data)
+  return(unname(coef(fit)["disp"]))
+}
+
+ci2 <- makeBootstrapCI(dispCoef, 
+                       mtcars,
+                       reps = 1000,
+                       compute = "serial")
+print(ci2)
+rebootstrap(ci2)
+```
+
+```{r}
+# Performance comparison
+time_serial_c <- system.time({
+  ci2_serial <- makeBootstrapCI(dispCoef, mtcars, reps = 1000, compute = "serial")
+})
+
+time_parallel_c <- system.time({
+  ci2_parallel <- makeBootstrapCI(dispCoef, mtcars, reps = 1000, compute = "parallel")
+})
+
+cat("\nSerial Execution Time (Part c):\n"); print(time_serial_c)
+cat("Parallel Execution Time (Part c):\n"); print(time_parallel_c)
+```
+
+Compare and comment:
+For the mtcars dataset, the serial execution is significantly faster than parallel execution. The dataset has only 32 rows, and fitting a linear model is computationally trivial. Spawning new R processes and communicating between them takes several seconds. Parallelization is not beneficial when the computational load per iteration is extremely small. It is only advantageous for heavy, time-consuming computations.
+
+
+# Problem 3
+```{r}
+# Load required packages
+library(lme4)
+library(dplyr)
+library(ggplot2)
+library(parallel)
+```
+
+
+```{r}
+# Load the large dataset
+cat("Loading data...\n")
+source("ps06q3.R") 
+
+unique_countries <- levels(df$country)
+```
+
+## a: Sequential Execution
+```{r}
+cat("\n--- Part a: Running 6 models sequentially ---\n")
+
+results_list_a <- list()
+time_taken_a <- numeric(length(unique_countries))
+names(time_taken_a) <- unique_countries
+
+for (ctry in unique_countries) {
+  cat("Fitting model for:", ctry, "\n")
+  
+  # 1. Filter data for the specific country
+  df_country <- df %>% filter(country == ctry)
+  
+  # 2. Standardize predictors within the country
+  df_country_std <- df_country %>%
+    mutate(
+      prior_gpa_std = as.numeric(scale(prior_gpa)),
+      forum_posts_std = as.numeric(scale(forum_posts)),
+      quiz_attempts_std = as.numeric(scale(quiz_attempts))
+    )
+  
+  # 3. Fit mixed effects logistic regression model and record time
+  time_taken_a[ctry] <- system.time({
+    model <- glmer(
+      completed_course ~ prior_gpa_std + forum_posts_std + quiz_attempts_std + (1 | device_type),
+      data = df_country_std,
+      family = binomial(link = "logit")
+    )
+  })["elapsed"]
+  
+  # 4. Extract coefficient for forum_posts
+  coef_val <- fixef(model)["forum_posts_std"]
+  results_list_a[[ctry]] <- data.frame(
+    country = ctry, 
+    forum_posts_coef = coef_val
+  )
+}
+
+```
+
+```{r}
+# Combine results
+results_a <- do.call(rbind, results_list_a)
+```
+
+```{r}
+# Print running times
+cat("\nExecution times for each country (seconds):\n")
+print(time_taken_a)
+cat("Total time for Part a:", sum(time_taken_a), "seconds\n")
+```
+
+```{r}
+# 5. Visualization
+plot_a <- ggplot(results_a, aes(x = country, y = forum_posts_coef, fill = country)) +
+  geom_bar(stat = "identity", color = "black") +
+  theme_minimal() +
+  labs(
+    title = "Estimated Coefficient for Forum Posts by Country (Standardized)",
+    x = "Country",
+    y = "Coefficient Estimate",
+    fill = "Country"
+  ) +
+  theme(legend.position = "none")
+
+print(plot_a)
+ggsave("part_a_plot.png", plot = plot_a, width = 8, height = 5)
+```
+
+Part a:
+The full dataset (251.8 MB, 3 million rows) was partitioned by country. Within each country, the predictors (prior_gpa, forum_posts, and quiz_attempts) were standardized using scale(). A mixed-effects logistic regression model was fitted using glmer from the lme4 package to predict completed_course, with device_type included as a random intercept.
+
+The sequential execution times (system.time()) for the 6 models were:
+
+Germany: 33.58s
+
+India: 54.78s
+
+Lithuania: 1.17s
+
+Nigeria: 2.17s
+
+Other: 126.77s
+
+US: 69.37s
+
+Total Sequential Running Time: 287.84 seconds.
+
+The visualization below shows the estimated coefficients for forum_posts across the 6 countries.
+
+
+## b. Optimized Execution using Parallelization
+```{r}
+cat("\n--- Part b: Running 6 models in parallel ---\n")
+
+# Define a function to encapsulate the model fitting for a single country
+fit_single_country <- function(ctry, full_data) {
+  # Suppress dplyr grouping messages to keep console clean
+  df_country <- full_data[full_data$country == ctry, ]
+  
+  df_country_std <- df_country
+  df_country_std$prior_gpa_std <- as.numeric(scale(df_country$prior_gpa))
+  df_country_std$forum_posts_std <- as.numeric(scale(df_country$forum_posts))
+  df_country_std$quiz_attempts_std <- as.numeric(scale(df_country$quiz_attempts))
+  
+  # Fit model
+  model <- glmer(
+    completed_course ~ prior_gpa_std + forum_posts_std + quiz_attempts_std + (1 | device_type),
+    data = df_country_std,
+    family = binomial(link = "logit")
+  )
+  
+  return(fixef(model)["forum_posts_std"])
+}
+
+```
+
+
+```{r}
+# Record parallel running time
+time_taken_b <- system.time({
+  # Set up parallel cluster
+  num_cores <- max(1, detectCores() - 1)
+  cl <- makePSOCKcluster(num_cores)
+  
+  # Export necessary objects
+  clusterExport(cl, varlist = c("df", "fit_single_country"), envir = environment())
+  
+  # Load required libraries in workers
+  clusterEvalQ(cl, {
+    library(lme4)
+  })
+  
+  # Execute in parallel
+  parallel_results <- parLapply(cl, unique_countries, fit_single_country, full_data = df)
+  
+  # Stop cluster
+  stopCluster(cl)
+})["elapsed"]
+
+cat("Total time for Part b (Parallel):", time_taken_b, "seconds\n")
+
+```
+
+
+```{r}
+# Format results to match Part a
+results_b <- data.frame(
+  country = unique_countries,
+  forum_posts_coef = unlist(parallel_results)
+)
+
+```
+
+
+```{r}
+# Validation
+comparison <- all.equal(results_a$forum_posts_coef, results_b$forum_posts_coef)
+cat("\nAre the results from Part a and Part b equal?", comparison, "\n")
+```
+
+Part b:
+Devised Approach: To minimize the running time without reducing the data size or switching modeling packages, I implemented data parallelization using the parallel package. Since the models for each country are independent, I set up a PSOCK cluster using available CPU cores. The large dataframe and a custom fitting function were exported to the worker nodes, and the 6 country models were trained concurrently using parLapply().
+
+Results & Comparison:
+
+(1)Total Parallel Running Time: 173.27 seconds.
+
+(2)Performance Gain: Parallelization reduced the total execution time by roughly 40% (from 287.84s to 173.27s).
+
+Validation: Running all.equal() on the coefficients from Part a and Part b returned TRUE. This demonstrates that the parallel optimization achieved identical statistical results while significantly improving computational efficiency.
+
+
+It is important to note that the performance gain is not linear (e.g., 6x). This is due to two main bottlenecks:
+
+(1)Communication Overhead: Sending a 251.8 MB dataframe to multiple CPU cores takes considerable time.
+
+(2)"Straggler" Effect: The parallel execution is limited by the slowest model. In Part a, the model for "Other" took 126.77 seconds. Even with infinite cores, the parallel version cannot finish faster than 126.77 seconds plus the data transfer overhead.
+
