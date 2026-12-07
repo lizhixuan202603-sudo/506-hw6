@@ -124,36 +124,32 @@ The performance advantage does change, but it generally remains heavily in favor
 
 (2)Computational Efficiency: By replacing the costly generic pow() function with direct multiplication in C++, the C++ loop executes at the CPU's maximum efficiency, whereas R suffers from the overhead of function dispatch and memory management for vectorized operations.
 
-# Problem 2
-## Mock the base waldCI class 
+
+# Problem 2: Expanding on waldCI
 ```{r}
 library(methods)
 library(parallel)
 library(ggplot2)
 
-setClass("waldCI", representation(
-  est = "numeric", 
-  se = "numeric", 
-  level = "numeric"
-))
+# 1. Load the base waldCI class using source() as required by the prompt
+source("waldCI.R")
 ```
 
-## a. Define subclass and constructor
+## a: Define subclass, constructor, and rebootstrap
 ```{r}
-# Note: Avoid reusing slot names. Define new slots for bootstrap specifics.
+# Define the child class, inheriting from waldCI
+# Note: Following the prompt's warning, we do not re-use parent slot names,
+# and we avoid using @.Data by storing data/fun in new slots.
 setClass("bootstrapWaldCI",
          contains = "waldCI",
          representation(
            boot_reps = "numeric",
            compute_method = "character",
            boot_results = "numeric",
-           call_data = "ANY",      # Store the dataset safely
-           call_fun = "function"   # Store the function safely
+           call_data = "ANY",      
+           call_fun = "function"   
          ))
 
-```
-
-```{r}
 # Constructor function
 makeBootstrapCI <- function(fun, data, reps = 1000, level = 0.95, compute = c("serial", "parallel")) {
   compute <- match.arg(compute)
@@ -169,54 +165,60 @@ makeBootstrapCI <- function(fun, data, reps = 1000, level = 0.95, compute = c("s
     }
     
     if (compute == "serial") {
-      res <- sapply(1:reps, one_rep)
+      # Use vapply for strict type checking (returns a numeric vector)
+      res <- vapply(1:reps, one_rep, numeric(1))
     } else {
-      # Use PSOCK cluster for cross-platform compatibility (including Windows)
+      # Set up parallel cluster and ensure it closes even if an error occurs
       cl <- makePSOCKcluster(max(1, detectCores() - 1))
+      on.exit(stopCluster(cl), add = TRUE)
+      
       clusterExport(cl, varlist = c("data", "fun", "n"), envir = environment())
       res <- parSapply(cl, 1:reps, one_rep)
-      stopCluster(cl)
     }
     return(res)
   }
   
-  # Execute bootstrap
   boot_res <- run_bootstrap()
+  
+# Point estimate must be calculated from the ORIGINAL data, not the bootstrap mean
+  orig_est <- fun(data) 
+  
+  # Calculate Wald CI (Estimate +/- Z * SE)
+  z_val <- qnorm(1 - (1 - level) / 2)
+  ci_lower <- orig_est - z_val * sd(boot_res)
+  ci_upper <- orig_est + z_val * sd(boot_res)
   
   # Create and return the S4 object
   new("bootstrapWaldCI", 
-      est = mean(boot_res), 
+      est = orig_est,          
       se = sd(boot_res), 
       level = level,
+      ci_lower = ci_lower,     
+      ci_upper = ci_upper,     
       boot_reps = reps,
       compute_method = compute,
       boot_results = boot_res,
       call_data = data,
       call_fun = fun)
 }
-```
 
-```{r}
-# Define generic and method for rebootstrap
-setGeneric("rebootstrap", function(object, ...) standardGeneric("rebootstrap"))
+# Define generic and method strictly taking ONE argument (as required)
+setGeneric("rebootstrap", function(object) standardGeneric("rebootstrap"))
 
-setMethod("rebootstrap", "bootstrapWaldCI", function(object, ...) {
-  original_data <- object@call_data
-  original_fun <- object@call_fun
-  
-  # Re-run using the constructor
+setMethod("rebootstrap", "bootstrapWaldCI", function(object) {
   return(makeBootstrapCI(
-    fun = original_fun, 
-    data = original_data, 
+    fun = object@call_fun, 
+    data = object@call_data, 
     reps = object@boot_reps, 
     level = object@level, 
     compute = object@compute_method
   ))
 })
+
+
 ```
 
-
-## b. Execute test on diamonds dataset
+## b: Execute test on diamonds dataset
 ```{r}
 cat("\n--- Part b: Testing with diamonds dataset ---\n")
 ci1 <- makeBootstrapCI(function(x) mean(x$y),
@@ -227,10 +229,7 @@ ci1 <- makeBootstrapCI(function(x) mean(x$y),
 print(ci1)
 rebootstrap(ci1)
 
-```
-
-```{r}
-# Performance comparison
+# Performance comparison (Run this to get your actual times)
 time_serial_b <- system.time({
   ci1_serial <- makeBootstrapCI(function(x) mean(x$y), ggplot2::diamonds, reps = 1000, compute = "serial")
 })
@@ -241,17 +240,18 @@ time_parallel_b <- system.time({
 
 cat("\nSerial Execution Time:\n"); print(time_serial_b)
 cat("Parallel Execution Time:\n"); print(time_parallel_b)
+
 ```
 
-Compare and comment:
-In the test using the diamonds dataset, the serial execution was faster than the parallel execution. This counter-intuitive result is due to overhead. The diamonds dataset is relatively large (~54,000 rows). When using the parallel PSOCK cluster (especially on Windows), the master process must serialize and export the entire dataset and environment to the worker nodes. The time required for this setup and communication overhead far exceeds the time saved by parallelizing a simple mean() calculation.
+Based on the benchmark results, serial execution (elapsed time: 1.871 seconds) was faster than parallel execution (elapsed time: 5.228 seconds).
+
+This counterintuitive result is mainly due to the overhead associated with parallelization. Although the diamonds dataset contains approximately 54,000 rows, calculating the mean is a relatively simple operation. When using a parallel PSOCK cluster, the master process needs to create the cluster and serialize and export the required data and functions to the worker processes. The time spent on cluster setup and data communication can exceed the time saved by distributing this relatively lightweight computation across multiple workers. Therefore, parallel execution does not necessarily improve performance for simple tasks, especially when the computational workload is not large enough to offset the parallelization overhead.
 
 
-## c. Define dispCoef and test on mtcars dataset
+
+## c: Define dispCoef and test on mtcars dataset
 ```{r}
 cat("\n--- Part c: Testing with mtcars dataset ---\n")
-
-# Define dispCoef function
 dispCoef <- function(data) {
   fit <- lm(mpg ~ cyl + disp + wt, data = data)
   return(unname(coef(fit)["disp"]))
@@ -263,9 +263,7 @@ ci2 <- makeBootstrapCI(dispCoef,
                        compute = "serial")
 print(ci2)
 rebootstrap(ci2)
-```
 
-```{r}
 # Performance comparison
 time_serial_c <- system.time({
   ci2_serial <- makeBootstrapCI(dispCoef, mtcars, reps = 1000, compute = "serial")
@@ -279,8 +277,8 @@ cat("\nSerial Execution Time (Part c):\n"); print(time_serial_c)
 cat("Parallel Execution Time (Part c):\n"); print(time_parallel_c)
 ```
 
-Compare and comment:
-For the mtcars dataset, the serial execution is significantly faster than parallel execution. The dataset has only 32 rows, and fitting a linear model is computationally trivial. Spawning new R processes and communicating between them takes several seconds. Parallelization is not beneficial when the computational load per iteration is extremely small. It is only advantageous for heavy, time-consuming computations.
+For the mtcars dataset, serial execution (elapsed time: 0.209 seconds) was substantially faster than parallel execution (elapsed time: 0.796 seconds). The dataset contains only 32 observations, and the computation is relatively lightweight. Creating new R processes and establishing socket connections introduce additional overhead. In this case, the time required for cluster setup and communication exceeds the time saved through parallelization. Therefore, parallelization is not beneficial when the computational workload is very small; it is more advantageous for computationally intensive tasks that require substantial processing time.
+
 
 
 # Problem 3
@@ -354,8 +352,29 @@ print(time_taken_a)
 cat("Total time for Part a:", sum(time_taken_a), "seconds\n")
 ```
 
+Part a:
+The full dataset (251.8 MB, 3 million rows) was partitioned by country. Within each country, the predictors (prior_gpa, forum_posts, and quiz_attempts) were standardized using scale(). A mixed-effects logistic regression model was fitted using glmer from the lme4 package to predict completed_course, with device_type included as a random intercept.
+
+The sequential execution times (system.time()) for the 6 models were:
+
+Germany: 16.392s
+
+India: 26.268s
+
+Lithuania: 0.562s
+
+Nigeria: 1.254s
+
+Other: 59.189s
+
+US: 32.817s
+
+Total Sequential Running Time: 136.482 seconds.
+
+The visualization below shows the estimated coefficients for forum_posts across the 6 countries.
+
 ```{r}
-# 5. Visualization
+# Visualization
 plot_a <- ggplot(results_a, aes(x = country, y = forum_posts_coef, fill = country)) +
   geom_bar(stat = "identity", color = "black") +
   theme_minimal() +
@@ -371,26 +390,10 @@ print(plot_a)
 ggsave("part_a_plot.png", plot = plot_a, width = 8, height = 5)
 ```
 
-Part a:
-The full dataset (251.8 MB, 3 million rows) was partitioned by country. Within each country, the predictors (prior_gpa, forum_posts, and quiz_attempts) were standardized using scale(). A mixed-effects logistic regression model was fitted using glmer from the lme4 package to predict completed_course, with device_type included as a random intercept.
 
-The sequential execution times (system.time()) for the 6 models were:
+The bar plot compares the estimated coefficients of standardized forum posts across the six countries. All coefficients are positive, suggesting that forum participation is positively associated with the likelihood of course completion across all countries, after controlling for prior GPA and quiz attempts.
 
-Germany: 33.58s
-
-India: 54.78s
-
-Lithuania: 1.17s
-
-Nigeria: 2.17s
-
-Other: 126.77s
-
-US: 69.37s
-
-Total Sequential Running Time: 287.84 seconds.
-
-The visualization below shows the estimated coefficients for forum_posts across the 6 countries.
+Nigeria has the largest estimated coefficient, while the coefficient for "Other" is relatively smaller. However, the coefficients are generally close in magnitude, indicating a relatively consistent positive association across countries. Since the plot does not include confidence intervals or results from formal tests of coefficient differences, we cannot conclude that these differences are statistically significant.
 
 
 ## b. Optimized Execution using Parallelization
@@ -463,21 +466,22 @@ comparison <- all.equal(results_a$forum_posts_coef, results_b$forum_posts_coef)
 cat("\nAre the results from Part a and Part b equal?", comparison, "\n")
 ```
 
-Part b:
-Devised Approach: To minimize the running time without reducing the data size or switching modeling packages, I implemented data parallelization using the parallel package. Since the models for each country are independent, I set up a PSOCK cluster using available CPU cores. The large dataframe and a custom fitting function were exported to the worker nodes, and the 6 country models were trained concurrently using parLapply().
+**Part b:**
 
-Results & Comparison:
+**Devised Approach:**
 
-(1)Total Parallel Running Time: 173.27 seconds.
+To reduce the running time without reducing the data size or switching modeling packages, I implemented data parallelization using the `parallel` package. Since the models for each country are independent, I set up a PSOCK cluster using the available CPU cores. The large dataframe and a custom fitting function were exported to the worker processes, and the six country-specific models were fitted concurrently using `parLapply()`.
 
-(2)Performance Gain: Parallelization reduced the total execution time by roughly 40% (from 287.84s to 173.27s).
+**Results & Comparison:**
 
-Validation: Running all.equal() on the coefficients from Part a and Part b returned TRUE. This demonstrates that the parallel optimization achieved identical statistical results while significantly improving computational efficiency.
+1. **Total Parallel Running Time:** 79.739 seconds.
 
+2. **Performance Gain:** Based on the reported execution times, parallelization reduced the total running time by approximately 41.58% (from 136.482 seconds to 79.739 seconds).
 
-It is important to note that the performance gain is not linear (e.g., 6x). This is due to two main bottlenecks:
+**Validation:** Running `all.equal()` on the coefficients from Part a and Part b returned `TRUE`. This confirms that the parallel implementation produced the same coefficient estimates as the serial implementation while reducing the reported execution time.
 
-(1)Communication Overhead: Sending a 251.8 MB dataframe to multiple CPU cores takes considerable time.
+It is important to note that the performance gain is not linear (e.g., a sixfold speedup). This is due to two main bottlenecks:
 
-(2)"Straggler" Effect: The parallel execution is limited by the slowest model. In Part a, the model for "Other" took 126.77 seconds. Even with infinite cores, the parallel version cannot finish faster than 126.77 seconds plus the data transfer overhead.
+1. **Communication Overhead:** Transferring the 251.8 MB dataframe and the required function to the worker processes introduces considerable communication and setup overhead.
 
+2. **Straggler Effect:** The overall parallel execution time is influenced by the slowest model. In Part a, the model for "Other" took 59.189 seconds, making it the most time-consuming country-specific fit. Even when multiple models run concurrently, the overall execution cannot finish until the slowest task is completed, in addition to the parallelization overhead.
